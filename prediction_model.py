@@ -19,7 +19,7 @@ from sklearn.metrics import (
     roc_auc_score, accuracy_score, precision_score, recall_score, f1_score,
     mean_absolute_error, mean_squared_error, r2_score, median_absolute_error,
 )
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import train_test_split, KFold
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from xgboost import XGBClassifier, XGBRegressor
 
@@ -40,12 +40,12 @@ X_cols = [
     "Primary Code",
     "Hybrid Structure",
     "Country",
+    "Geo_macro",
 ]
 archetype_cols = [
     "Construction period bucket",
     "Typology",
     "Primary Code",
-    "Hybrid Structure",
     "Country",
 ]
 y_cols = ["Concrete", "Glass", "Steel", "Wood", "Brick"]
@@ -144,7 +144,7 @@ def prepare_data(
     preprocessor = ColumnTransformer(transformers=[
         ("num", StandardScaler(), ["Construction period"]),
         ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False),
-         ["Construction period bucket", "Typology", "Primary Code", "Hybrid Structure", "Country"]),
+         ["Construction period bucket", "Typology", "Primary Code", "Country", "Geo_macro"]),
     ])
     X_train_proc = preprocessor.fit_transform(X_train)
     X_val_proc   = preprocessor.transform(X_val)
@@ -616,7 +616,8 @@ class FinalQueryModel:
         _default = dict(n_estimators=300, max_depth=4, learning_rate=0.05,
                         subsample=0.8, colsample_bytree=0.8,
                         reg_alpha=0.0, reg_lambda=1.0, random_state=SEED)
-        self.tuned_observation_model = ObservationModel(**(observation_params or _default))
+        self._observation_params = observation_params or _default
+        self.tuned_observation_model = ObservationModel(**self._observation_params)
         self.tuned_intensity_model   = IntensityModel(
             **(intensity_params or _default),
             per_material_params=per_material_intensity_params,
@@ -656,7 +657,7 @@ class FinalQueryModel:
                     archetype_means[key][m] = np.nan
         return archetype_means
 
-    def fit(self, X_proc, y_raw, y_mask, X_raw=None):
+    def fit(self, X_proc, y_raw, y_mask, X_raw=None, ips_n_folds=5):
         y_observed = y_mask
         self.n_observed_train_ = {
             mat: int(y_observed[:, m].sum()) for m, mat in enumerate(y_cols)
@@ -666,9 +667,16 @@ class FinalQueryModel:
             self._build_archetype_means(X_raw, y_raw, y_mask)
             if X_raw is not None else {}
         )
+        # Cross-fitted OOF propensity scores for unbiased IPS weighting of Stage 2.
+        kf = KFold(n_splits=ips_n_folds, shuffle=True, random_state=SEED)
+        p_recorded_oof = np.zeros((X_proc.shape[0], len(y_cols)), dtype=float)
+        for fold_train_idx, fold_oof_idx in kf.split(X_proc):
+            obs_fold = ObservationModel(**self._observation_params)
+            obs_fold.fit(X_proc[fold_train_idx], y_observed[fold_train_idx])
+            p_recorded_oof[fold_oof_idx] = obs_fold.predict_proba(X_proc[fold_oof_idx])
+        # Train final observation model on all training data.
         self.tuned_observation_model.fit(X_proc, y_observed)
-        p_recorded = self.tuned_observation_model.predict_proba(X_proc)
-        self.tuned_intensity_model.fit(X_proc, y_raw, y_observed, p_recorded=p_recorded)
+        self.tuned_intensity_model.fit(X_proc, y_raw, y_observed, p_recorded=p_recorded_oof)
         return self
 
     def query(self, X_proc, X_raw=None):
@@ -791,10 +799,14 @@ best_observation_params = {**obs_study.best_params, "random_state": SEED}
 print(f"Stage 1 best  mean AUC = {-obs_study.best_value:.4f}")
 print("best_observation_params:", best_observation_params)
 
-# Precompute Stage 1 recording probabilities on train for Stage 2 IPS weighting.
-obs_for_ips = ObservationModel(**best_observation_params)
-obs_for_ips.fit(data["X_train_proc"], data["y_train_mask"])
-p_rec_train_for_ips = obs_for_ips.predict_proba(data["X_train_proc"])
+# Cross-fitted Stage 1 probabilities for unbiased IPS weights (5-fold OOF).
+kf = KFold(n_splits=5, shuffle=True, random_state=SEED)
+p_rec_train_for_ips = np.zeros((len(data["X_train_proc"]), len(y_cols)), dtype=float)
+for fold_train_idx, fold_oof_idx in kf.split(data["X_train_proc"]):
+    obs_fold = ObservationModel(**best_observation_params)
+    obs_fold.fit(data["X_train_proc"][fold_train_idx], data["y_train_mask"][fold_train_idx])
+    p_rec_train_for_ips[fold_oof_idx] = obs_fold.predict_proba(data["X_train_proc"][fold_oof_idx])
+print("Cross-fitted IPS propensity scores computed (5-fold).")
 
 # ── Stage 2: Global Intensity Model (shared hyperparams, used as fallback) ───
 def _int_objective(trial):
@@ -1143,6 +1155,79 @@ for m, mat in enumerate(y_cols):
 
 
 # ==========================================================
+# IPW Ablation — Stage 2 with vs. without inverse-propensity weights
+#
+# Re-trains Stage 2 using the SAME tuned hyperparameters but with
+# uniform sample weights (p_recorded=None) to isolate IPW\'s contribution.
+# A positive Gain% means IPW reduces MAE relative to no-IPW.
+# The low-support sub-group (archetype_n_train <= 3) is analysed
+# separately because IPW up-weights under-represented archetypes and
+# should benefit them most.
+# ==========================================================
+
+# ── Re-train Stage 2 without IPW (uniform weights) ──────────────────────────
+_per_mat_params = getattr(
+    final_query_model.tuned_intensity_model, "per_material_params", {}
+)
+no_ipw_model = IntensityModel(per_material_params=_per_mat_params)
+no_ipw_model.fit(
+    data["X_train_proc"],
+    data["y_train_raw"],
+    data["y_train_mask"],
+    p_recorded=None,          # uniform weights — no IPW
+)
+intervals_no_ipw = no_ipw_model.predict_quantiles(data["X_test_proc"])
+
+# ── Full test-set comparison ─────────────────────────────────────────────────
+print("IPW Ablation — Stage 2 with vs. without IPW  (test set, observed rows only)")
+print(f"{'Material':<12}  {'n_obs':>6}  {'MAE (IPW)':>11}  {'MAE (no-IPW)':>13}  {'ΔMAE':>8}  {'Gain%':>7}")
+print("-" * 68)
+
+for m, mat in enumerate(y_cols):
+    obs = data["y_test_mask"][:, m]
+    if obs.sum() < 2:
+        continue
+    y_true     = data["y_test_raw"][obs, m]
+    mae_ipw    = mean_absolute_error(y_true, intervals_test[mat]["p50"][obs])
+    mae_no_ipw = mean_absolute_error(y_true, intervals_no_ipw[mat]["p50"][obs])
+    delta      = mae_ipw - mae_no_ipw
+    gain_pct   = (mae_no_ipw - mae_ipw) / mae_no_ipw * 100
+    flag       = "  ✓" if gain_pct > 0 else "  ✗"
+    print(f"{mat:<12}  {int(obs.sum()):>6}  {mae_ipw:>11.2f}  {mae_no_ipw:>13.2f}  "
+          f"{delta:>+8.2f}  {gain_pct:>6.1f}%{flag}")
+
+# ── Low-support sub-group (archetype_n_train <= 3) ──────────────────────────
+print("\n--- Low-support archetypes only (archetype_n_train ≤ 3) ---")
+print(f"{'Material':<12}  {'n_low':>7}  {'MAE (IPW)':>11}  {'MAE (no-IPW)':>13}  {'Gain%':>7}")
+print("-" * 57)
+
+_q = final_query_model.query(data["X_test_proc"], X_raw=data["X_test_raw"])
+arch_n = np.array(_q[y_cols[0]]["archetype_n_train"], dtype=float)
+low_mask = arch_n <= 3
+
+for m, mat in enumerate(y_cols):
+    obs_test = data["y_test_mask"][:, m]
+    obs_low  = obs_test & low_mask
+    if obs_low.sum() < 5:
+        print(f"{mat:<12}  {int(obs_low.sum()):>7}  (n < 5, skipped)")
+        continue
+    y_true     = data["y_test_raw"][obs_low, m]
+    mae_ipw    = mean_absolute_error(y_true, intervals_test[mat]["p50"][obs_low])
+    mae_no_ipw = mean_absolute_error(y_true, intervals_no_ipw[mat]["p50"][obs_low])
+    gain_pct   = (mae_no_ipw - mae_ipw) / mae_no_ipw * 100
+    flag       = "  ✓" if gain_pct > 0 else "  ✗"
+    print(f"{mat:<12}  {int(obs_low.sum()):>7}  {mae_ipw:>11.2f}  {mae_no_ipw:>13.2f}  "
+          f"{gain_pct:>6.1f}%{flag}")
+
+print("\nNote: Gain% = (MAE_no_IPW - MAE_IPW) / MAE_no_IPW * 100.")
+print("      IPW up-weights under-represented archetypes; gains are")
+print("      expected to be largest in the low-support sub-group.")
+
+
+# In[19]:
+
+
+# ==========================================================
 # Final Summary Table — Test Set
 # ==========================================================
 
@@ -1198,7 +1283,7 @@ def _val(mat, col):
     return float(v) if not pd.isna(v) else float("nan")
 
 
-# In[19]:
+# In[20]:
 
 
 # ==========================================================
@@ -1269,7 +1354,7 @@ if RUN_CLIP_SENSITIVITY:
 # recording uncertainty in Stage 1.
 # 
 
-# In[20]:
+# In[21]:
 
 
 # ==========================================================
@@ -1305,12 +1390,17 @@ plt.show()
 # those without. The dashed red line marks the random-classifier baseline (AUC = 0.5).
 # 
 
-# In[21]:
+# In[22]:
 
 
 # ==========================================================
 # Figure 2 — Observation model performance (AUC)
 # ==========================================================
+
+plt.rcParams.update({
+    "font.size": 13, "axes.titlesize": 14, "axes.labelsize": 13,
+    "xtick.labelsize": 12, "ytick.labelsize": 12, "legend.fontsize": 11,
+})
 
 aucs   = [_val(mat, "AUC") for mat in y_cols]
 colors = [_C1 if not pd.isna(v) else _GRAY for v in aucs]
@@ -1323,12 +1413,12 @@ ax.axhline(0.5, color=_REF, lw=1.5, ls="--",
 for bar, v in zip(bars, aucs):
     if not pd.isna(v):
         ax.text(bar.get_x() + bar.get_width() / 2, v + 0.012,
-                f"{v:.3f}", ha="center", va="bottom", fontsize=9)
+                f"{v:.3f}", ha="center", va="bottom", fontsize=12)
 ax.set_ylim(0, 1.08)
-ax.set_xlabel("Material")
-ax.set_ylabel("AUC-ROC (test set)")
-ax.set_title("Observation model performance by material")
-ax.legend(fontsize=8)
+ax.set_xlabel("Material", fontsize=13)
+ax.set_ylabel("AUC-ROC (test set)", fontsize=13)
+ax.set_title("Observation model performance by material", fontsize=14)
+ax.legend(fontsize=11)
 plt.tight_layout()
 plt.show()
 
@@ -1341,12 +1431,17 @@ plt.show()
 # conditional intensity estimates.
 # 
 
-# In[22]:
+# In[23]:
 
 
 # ==========================================================
 # Figure 3 — Conditional intensity model error (MAE)
 # ==========================================================
+
+plt.rcParams.update({
+    "font.size": 13, "axes.titlesize": 14, "axes.labelsize": 13,
+    "xtick.labelsize": 12, "ytick.labelsize": 12, "legend.fontsize": 11,
+})
 
 maes   = [_val(mat, "MAE") for mat in y_cols]
 colors = [_C1 if not pd.isna(v) else _GRAY for v in maes]
@@ -1358,10 +1453,10 @@ for bar, v in zip(bars, maes):
     if not pd.isna(v) and v > 0:
         ax.text(bar.get_x() + bar.get_width() / 2,
                 bar.get_height() + max(vals) * 0.012,
-                f"{v:.1f}", ha="center", va="bottom", fontsize=9)
-ax.set_xlabel("Material")
-ax.set_ylabel("MAE  (kg/m²)")
-ax.set_title("Conditional reported-intensity model error by material")
+                f"{v:.1f}", ha="center", va="bottom", fontsize=12)
+ax.set_xlabel("Material", fontsize=13)
+ax.set_ylabel("MAE  (kg/m²)", fontsize=13)
+ax.set_title("Conditional reported-intensity model error by material", fontsize=14)
 plt.tight_layout()
 plt.show()
 
@@ -1375,12 +1470,17 @@ plt.show()
 # one order of magnitude.
 # 
 
-# In[23]:
+# In[24]:
 
 
 # ==========================================================
 # Figure 4 — Observed vs predicted reported intensity
 # ==========================================================
+
+plt.rcParams.update({
+    "font.size": 13, "axes.titlesize": 14, "axes.labelsize": 13,
+    "xtick.labelsize": 12, "ytick.labelsize": 12, "legend.fontsize": 11,
+})
 
 fig, axes = plt.subplots(1, len(y_cols), figsize=(14, 3.8))
 
@@ -1390,7 +1490,7 @@ for ax, m in zip(axes, range(len(y_cols))):
     if obs.sum() < 2:
         ax.text(0.5, 0.5, "insufficient\ndata", transform=ax.transAxes,
                 ha="center", va="center", color=_GRAY)
-        ax.set_title(mat, fontsize=10)
+        ax.set_title(mat, fontsize=13)
         continue
 
     y_true = data["y_test_raw"][obs, m]
@@ -1413,13 +1513,13 @@ for ax, m in zip(axes, range(len(y_cols))):
     ax.set_xlim(lo, hi)
     ax.set_ylim(lo, hi)
 
-    ax.set_title(mat, fontsize=10)
-    ax.set_xlabel("Observed  (kg/m²)", fontsize=8)
+    ax.set_title(mat, fontsize=13)
+    ax.set_xlabel("Observed  (kg/m²)", fontsize=12)
     if m == 0:
-        ax.set_ylabel("Predicted p50  (kg/m²)", fontsize=8)
-    ax.legend(fontsize=7, loc="upper left")
+        ax.set_ylabel("Predicted p50  (kg/m²)", fontsize=12)
+    ax.legend(fontsize=11, loc="upper left")
 
-fig.suptitle("Observed vs predicted reported intensity (test set)", fontsize=11)
+fig.suptitle("Observed vs predicted reported intensity (test set)", fontsize=13)
 plt.tight_layout()
 plt.show()
 
@@ -1432,12 +1532,17 @@ plt.show()
 # suggests the intervals are too wide; under-coverage suggests they are too narrow.
 # 
 
-# In[24]:
+# In[25]:
 
 
 # ==========================================================
 # Figure 5 — Empirical interval coverage
 # ==========================================================
+
+plt.rcParams.update({
+    "font.size": 13, "axes.titlesize": 14, "axes.labelsize": 13,
+    "xtick.labelsize": 12, "ytick.labelsize": 12, "legend.fontsize": 11,
+})
 
 covs_u = [_val(mat, "CovU") for mat in y_cols]
 covs_c = [_val(mat, "CovC") for mat in y_cols]
@@ -1450,21 +1555,23 @@ x = np.arange(len(y_cols))
 width = 0.35
 
 fig, ax = plt.subplots(figsize=(8, 3.8))
-bars_u = ax.bar(x - width / 2, vals_u, width, color=_GRAY,   edgecolor="white", label="Uncalibrated",  zorder=3, alpha=0.8)
-bars_c = ax.bar(x + width / 2, vals_c, width, color=colors,  edgecolor="white", label="Calibrated",    zorder=3)
+bars_u = ax.bar(x - width/2, vals_u, width, color=_GRAY,  edgecolor="white",
+                label="Uncalibrated", zorder=3, alpha=0.8)
+bars_c = ax.bar(x + width/2, vals_c, width, color=colors, edgecolor="white",
+                label="Calibrated",   zorder=3)
 ax.axhline(0.90, color=_REF, lw=1.5, ls="--",
            label="Nominal 90% coverage", zorder=2)
 for bar, v in zip(bars_c, covs_c):
     if not pd.isna(v):
         ax.text(bar.get_x() + bar.get_width() / 2, v + 0.012,
-                f"{v:.2f}", ha="center", va="bottom", fontsize=8)
+                f"{v:.2f}", ha="center", va="bottom", fontsize=12)
 ax.set_ylim(0, 1.18)
 ax.set_xticks(x)
-ax.set_xticklabels(y_cols)
-ax.set_xlabel("Material")
-ax.set_ylabel("Empirical coverage (test set)")
-ax.set_title("Empirical coverage of 90% prediction intervals")
-ax.legend(fontsize=8)
+ax.set_xticklabels(y_cols, fontsize=12)
+ax.set_xlabel("Material", fontsize=13)
+ax.set_ylabel("Empirical coverage (test set)", fontsize=13)
+ax.set_title("Empirical coverage of 90% prediction intervals", fontsize=14)
+ax.legend(fontsize=11)
 plt.tight_layout()
 plt.show()
 
@@ -1479,12 +1586,17 @@ plt.show()
 # intensity, which is the recording probability multiplied by the conditional median.
 # 
 
-# In[25]:
+# In[26]:
 
 
 # ==========================================================
 # Figure 6 — Example query output
 # ==========================================================
+
+plt.rcParams.update({
+    "font.size": 13, "axes.titlesize": 14, "axes.labelsize": 13,
+    "xtick.labelsize": 12, "ytick.labelsize": 12, "legend.fontsize": 11,
+})
 
 # Pick first test row where at least 3 materials are recorded
 example_idx = next(
@@ -1504,16 +1616,16 @@ mean_val = [float(result[mat]["mean"][0])              for mat in y_cols]
 exp_rep  = [float(result[mat]["expected_reported"][0]) for mat in y_cols]
 x        = np.arange(len(y_cols))
 
-fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4.5))
 
 # -- Left: recording probability --
 ax1.bar(y_cols, p_rec, color=_C1, edgecolor="white", zorder=3)
 for i, v in enumerate(p_rec):
-    ax1.text(i, v + 0.025, f"{v:.2f}", ha="center", fontsize=9)
+    ax1.text(i, v + 0.025, f"{v:.2f}", ha="center", fontsize=12)
 ax1.set_ylim(0, 1.12)
-ax1.set_xlabel("Material")
-ax1.set_ylabel("Recording probability")
-ax1.set_title("P(recorded | building features)")
+ax1.set_xlabel("Material", fontsize=13)
+ax1.set_ylabel("Recording probability", fontsize=13)
+ax1.set_title("P(recorded | building features)", fontsize=14)
 
 # -- Right: conditional intensity + PI --
 err_lo = [max(p50[i] - p05[i], 0.0) for i in range(len(y_cols))]
@@ -1527,13 +1639,13 @@ ax2.scatter(x, mean_val, color=_REF, zorder=6, s=70, marker="D",
 ax2.scatter(x, exp_rep, color=_C2, zorder=5, s=60,
             label="Expected reported  (p_rec × p50)")
 ax2.set_xticks(x)
-ax2.set_xticklabels(y_cols)
-ax2.set_xlabel("Material")
-ax2.set_ylabel("Reported intensity  (kg/m²)")
-ax2.set_title("Conditional intensity + 90% prediction interval")
-ax2.legend(fontsize=8)
+ax2.set_xticklabels(y_cols, fontsize=12)
+ax2.set_xlabel("Material", fontsize=13)
+ax2.set_ylabel("Reported intensity  (kg/m²)", fontsize=13)
+ax2.set_title("Conditional intensity + 90% prediction interval", fontsize=14)
+ax2.legend(fontsize=11)
 
-fig.suptitle("Example query — single building from test set", fontsize=11)
+fig.suptitle("Example query — single building from test set", fontsize=13)
 plt.tight_layout()
 plt.show()
 
@@ -1553,7 +1665,7 @@ for i, mat in enumerate(y_cols):
     print(f"  {mat:<10}  {p05[i]:>8.2f}  {p50[i]:>8.2f}  {mean_val[i]:>8.2f}  {p95[i]:>8.2f}")
 
 
-# In[26]:
+# In[ ]:
 
 
 # ==========================================================
@@ -1605,8 +1717,8 @@ FinalQueryModel.__module__  = "prediction_model"
 import json as _json
 
 # 1. Trained model
-joblib.dump(final_query_model, "model.joblib")
-print("Saved: model.joblib")
+joblib.dump(final_query_model, "model_finalquery.joblib")
+print("Saved: model_finalquery.joblib")
 
 # 2. Preprocessor
 joblib.dump(data["preprocessor"], "preprocessor.joblib")

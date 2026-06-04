@@ -18,7 +18,6 @@ archetype_cols = [
     "Construction period bucket",
     "Typology",
     "Primary Code",
-    "Hybrid Structure",
     "Country",
 ]
 y_cols = ["Concrete", "Glass", "Steel", "Wood", "Brick"]
