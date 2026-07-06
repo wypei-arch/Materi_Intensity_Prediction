@@ -12,9 +12,7 @@ The main exported files are:
 - `model_finalquery.joblib` - primary serialized `FinalQueryModel`
 - `preprocessor.joblib` - fitted preprocessing pipeline
 - `model_classes.py` - lightweight class definitions for `joblib` deserialization in the app
-- `prediction_model.py` - notebook export of the full training pipeline
 - `model_info.json` - saved schema and training metadata
-- `evaluation_summary.csv` - held-out test metrics used below
 
 `Material_Intensity_Predictor.py` loads `model_finalquery.joblib` first and falls back to `model.joblib` for backward compatibility.
 
@@ -94,7 +92,7 @@ Observed training rows per material:
 
 ## Held-Out Test Metrics
 
-From `evaluation_summary.csv`:
+From the latest notebook evaluation export:
 
 | Material | AUC | MAE | RMSE | R2 | Uncal. Cov. | Cal. Cov. |
 |---|---:|---:|---:|---:|---:|---:|
@@ -117,9 +115,9 @@ If you regenerate artifacts from `prediction_model.ipynb`, rerun the export cell
 
 - `model_finalquery.joblib`
 - `preprocessor.joblib`
-- `prediction_model.py`
 - `model_info.json`
-- `evaluation_summary.csv`
+- `model_classes.py`
+- `Material_Intensity_Predictor.py`
 
 ## Troubleshooting
 
