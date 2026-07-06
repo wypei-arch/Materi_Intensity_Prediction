@@ -27,7 +27,8 @@ ARTIFACT_DIR = Path(__file__).resolve().parent
 # Load material columns from model_info.json instead of importing prediction_model
 with open(ARTIFACT_DIR / "model_info.json") as f:
     _model_info = json.load(f)
-    Y_COLS = _model_info.get("y_cols", ["Concrete", "Steel", "Glass", "Wood", "Brick"])
+    Y_COLS   = _model_info.get("y_cols", ["Concrete", "Steel", "Glass", "Wood", "Brick"])
+
 
 def render_percentile_bar(material: str, p05: float, p50: float, p95: float):
     st.markdown(
@@ -67,12 +68,12 @@ def infer_geo_macro(country: str) -> str:
 def infer_construction_period_bucket(year: int) -> str:
     if year < 1945:
         return "pre_1945"
-    if year < 1980:
-        return "1945_1980"
-    if year < 2000:
-        return "1980_2000"
+    if year < 1970:
+        return "1945_1970"
+    if year < 1990:
+        return "1970_1990"
     if year < 2010:
-        return "2000_2010"
+        return "1990_2010"
     return "post_2010"
 
 
@@ -182,9 +183,9 @@ HYBRID_STRUCTURE_MAP = {
 
 CONSTRUCTION_PERIOD_BUCKETS = [
     "pre_1945",
-    "1945_1980",
-    "1980_2000",
-    "2000_2010",
+    "1945_1970",
+    "1970_1990",
+    "1990_2010",
     "post_2010",
 ]
 
