@@ -45,7 +45,7 @@ Important interval note:
 The saved `preprocessor.joblib` currently transforms these columns:
 
 - numeric: `Construction period`
-- categorical: `Construction period bucket`, `Typology`, `Primary Code`, `Country`, `Geo_macro`
+- categorical: `Construction period bucket`, `Typology`, `Primary Code`, `Hybrid Structure`, `Country`, `Geo_macro`
 
 Archetype support metadata is computed from:
 
@@ -56,7 +56,7 @@ Archetype support metadata is computed from:
 
 Implementation note:
 
-- `Hybrid Structure` is present in the notebook feature metadata but is not used by the saved preprocessor.
+- The saved `preprocessor.joblib` transforms `Hybrid Structure` as a categorical feature alongside the others listed above.
 - The current Streamlit app should supply `Geo_macro` when serving freshly exported notebook artifacts.
 
 ## Prediction Outputs
@@ -78,31 +78,31 @@ For each material (`Concrete`, `Glass`, `Steel`, `Wood`, `Brick`), `FinalQueryMo
 From `model_info.json`:
 
 - `SEED = 42`
-- data split: train `1799`, validation `385`, test `386`
+- data split: train `1848`, validation `396`, test `396` (deterministic, ID-based split; see `fixed_split_manifest.csv` in the main [material-intensity](https://github.com/City-Syntax/material-intensity) repository)
 
 Observed training rows per material:
 
 | Material | Observed Train Rows |
 |---|---:|
-| Concrete | 1385 |
-| Glass | 886 |
-| Steel | 1638 |
-| Wood | 1452 |
-| Brick | 1200 |
+| Concrete | 1450 |
+| Glass | 920 |
+| Steel | 1674 |
+| Wood | 1530 |
+| Brick | 1259 |
 
 ## Held-Out Test Metrics
 
-From the latest notebook evaluation export:
+From the latest evaluation export (single fixed test split; see the [material-intensity](https://github.com/City-Syntax/material-intensity) repository for the paper's primary 5-fold cross-validated results):
 
 | Material | AUC | MAE | RMSE | R2 | Uncal. Cov. | Cal. Cov. |
 |---|---:|---:|---:|---:|---:|---:|
-| Concrete | 0.963 | 498.65 | 956.64 | 0.153 | 0.835 | 0.882 |
-| Glass | 0.966 | 1.15 | 1.79 | 0.400 | 0.803 | 0.870 |
-| Steel | 0.984 | 20.15 | 55.30 | 0.222 | 0.824 | 0.905 |
-| Wood | 0.953 | 9.90 | 21.19 | 0.517 | 0.863 | 0.895 |
-| Brick | 0.943 | 242.05 | 645.71 | 0.166 | 0.884 | 0.924 |
+| Concrete | 0.922 | 442.56 | 687.85 | 0.369 | 0.818 | 0.886 |
+| Glass | 0.963 | 1.30 | 2.55 | 0.171 | 0.885 | 0.922 |
+| Steel | 0.957 | 27.34 | 98.76 | 0.070 | 0.848 | 0.888 |
+| Wood | 0.926 | 9.98 | 18.68 | 0.697 | 0.800 | 0.925 |
+| Brick | 0.946 | 250.48 | 966.50 | 0.088 | 0.872 | 0.917 |
 
-`Cal. Cov.` refers to validation-derived conformal calibration analysed in the notebook, not to interval values returned directly by the exported model.
+`Cal. Cov.` refers to validation-derived conformal calibration analysed during evaluation, not to interval values returned directly by the exported model.
 
 ## Quick Start
 
